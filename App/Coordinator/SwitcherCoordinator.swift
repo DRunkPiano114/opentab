@@ -97,13 +97,24 @@ final class SwitcherCoordinator {
     // MARK: - Events
 
     /// Consumes `trigger.events` until `stop()`.
+    ///
+    /// The periodic tick is upkeep nobody is waiting on. It runs in a task of
+    /// its own at utility priority, and the blocking reads behind it take
+    /// their QoS from that. The loop does not await it: awaiting a task
+    /// raises it to the awaiter's priority. An event that queues behind a
+    /// running tick raises it the same way, through the serial lane, so the
+    /// tick never holds a user-facing read back at utility.
     func start(trigger: any RefreshTrigger) {
         eventTask?.cancel()
         let events = trigger.events
         eventTask = Task { [weak self] in
             for await event in events {
                 guard let self, !Task.isCancelled else { return }
-                await self.handle(event)
+                if case .periodic = event {
+                    Task(priority: .utility) { await self.handle(event) }
+                } else {
+                    await self.handle(event)
+                }
             }
         }
     }

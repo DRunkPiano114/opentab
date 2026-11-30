@@ -11,6 +11,7 @@ final class FakeWindowSource: WindowSource, @unchecked Sendable {
         var windows: [AppKey: [WindowSnapshot]] = [:]
         var failing: [AppKey: AXSourceError] = [:]
         var reads: [AppKey: Int] = [:]
+        var priorities: [AppKey: [TaskPriority]] = [:]
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -25,14 +26,31 @@ final class FakeWindowSource: WindowSource, @unchecked Sendable {
 
     func reads(of app: AppInfo) -> Int { lock.withLock { $0.reads[app.key] ?? 0 } }
 
+    /// The priority of the task behind each read of `app`, in order.
+    func priorities(of app: AppInfo) -> [TaskPriority] { lock.withLock { $0.priorities[app.key] ?? [] } }
+
     func snapshot(of app: AppInfo, deadline: ContinuousClock.Instant) async throws -> [WindowSnapshot] {
+        let priority = Task.currentPriority
         let (result, failure) = lock.withLock { state -> ([WindowSnapshot], AXSourceError?) in
             state.reads[app.key, default: 0] += 1
+            state.priorities[app.key, default: []].append(priority)
             return (state.windows[app.key] ?? [], state.failing[app.key])
         }
         if let failure { throw failure }
         return result
     }
+}
+
+/// A trigger whose events the test sends by hand.
+final class FakeRefreshTrigger: RefreshTrigger {
+    let events: AsyncStream<RefreshEvent>
+    private let continuation: AsyncStream<RefreshEvent>.Continuation
+
+    init() {
+        (events, continuation) = AsyncStream<RefreshEvent>.makeStream()
+    }
+
+    func send(_ event: RefreshEvent) { continuation.yield(event) }
 }
 
 final class FakeAppDirectory: AppDirectory, @unchecked Sendable {

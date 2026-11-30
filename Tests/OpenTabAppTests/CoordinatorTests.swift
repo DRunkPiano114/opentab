@@ -475,6 +475,44 @@ final class CoordinatorTests: XCTestCase {
         XCTAssertEqual(chromeRows.map(\.title), ["GitHub", "Docs", "Mail"])
         XCTAssertEqual(chromeRows.map(\.count), [3, 2, nil])
     }
+
+    // MARK: Read priority
+
+    func testPeriodicTickFromTheTriggerReadsAtUtilityPriority() async throws {
+        let trigger = FakeRefreshTrigger()
+        harness.coordinator.start(trigger: trigger)
+        defer { harness.coordinator.stop() }
+
+        trigger.send(.periodic)
+        try await poll("the tick's window read") { harness.source.reads(of: notes) > 0 }
+        let duringTick = harness.source.priorities(of: notes)
+        // Queues behind the tick, so the tick is over before the test is.
+        await harness.coordinator.refreshEverything()
+
+        XCTAssertEqual(duringTick, [.utility])
+    }
+
+    func testOtherEventsFromTheTriggerReadAboveUtilityPriority() async throws {
+        let trigger = FakeRefreshTrigger()
+        harness.coordinator.start(trigger: trigger)
+        defer { harness.coordinator.stop() }
+
+        trigger.send(.titleChanged(notes))
+        try await poll("the event's window read") { harness.source.reads(of: notes) > 0 }
+        let duringEvent = harness.source.priorities(of: notes)
+        await harness.coordinator.refreshEverything()
+
+        XCTAssertEqual(duringEvent.count, 1)
+        XCTAssertTrue(duringEvent.allSatisfy { $0 > .utility }, "\(duringEvent)")
+    }
+
+    private func poll(_ what: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return XCTFail("timed out waiting for \(what)") }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
 }
 
 @MainActor
