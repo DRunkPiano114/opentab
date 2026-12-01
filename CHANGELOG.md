@@ -4,7 +4,11 @@ What's new in each release of OpenTab, written for the people who use it.
 Version headings and dates follow Keep a Changelog; categories are
 New / Changed / Improved / Fixed / Security.
 
-## [0.4.2] - 2026-10-27
+## [0.4.2] - 2026-12-01
+
+### Improved
+
+- OpenTab's background checks for window changes run on the Mac's efficiency cores, so OpenTab uses less energy while you are not switching windows. Opening the switcher and choosing a window are as fast as before.
 
 ### Fixed
 
