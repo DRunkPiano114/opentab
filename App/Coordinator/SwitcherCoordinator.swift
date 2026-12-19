@@ -39,6 +39,11 @@ final class SwitcherCoordinator {
         /// The most periodic ticks skipped between two reads of such an app.
         /// The gap starts at one tick and doubles per failed read up to this.
         var windowBackoffMaxSkip = 32
+        /// The periodic tick reads a browser's tabs only when its latest tab
+        /// read, from any path, started at least this long ago. A change that
+        /// retitles a window already triggers a read; the tick only has to
+        /// catch the rest, such as a tab opened in the background.
+        var periodicTabReadInterval: Duration = .seconds(30)
     }
 
     private(set) var store: TabStore
@@ -66,6 +71,8 @@ final class SwitcherCoordinator {
     /// rows were dropped because of them.
     private var tabFailures: [AppKey: Int] = [:]
     private var tabsUnavailable: Set<AppKey> = []
+    /// When each browser's latest tab read started.
+    private var tabReadStarts: [AppKey: ContinuousClock.Instant] = [:]
     /// Resolved `.cg` key -> the `.ax` key the source cached the element
     /// under, and the reverse. Activation goes through the original key.
     private var aliasToSource: [WindowKey: WindowKey] = [:]
@@ -211,11 +218,14 @@ final class SwitcherCoordinator {
     /// would strike out windows that are only momentarily off the table.
     /// Serialised with the event stream.
     func refreshEverything(seedFocus: Bool = false) async {
-        await serial.run(0) { await self.reconcile(seedFocus: seedFocus, sweep: false) }
+        await serial.run(0) { await self.reconcile(seedFocus: seedFocus, sweep: false, periodic: false) }
     }
 
     /// The periodic tick: windows, the WindowServer sweep, then tabs.
-    private func reconcile(seedFocus: Bool, sweep: Bool, periodic: Bool = false) async {
+    /// `periodic` marks the tick itself: it advances the backoff clock, skips
+    /// backed-off apps, and leaves out browsers whose tabs were read within
+    /// `periodicTabReadInterval`.
+    private func reconcile(seedFocus: Bool, sweep: Bool, periodic: Bool) async {
         if periodic { periodicTicks += 1 }
         await refreshAll(seedFocus: seedFocus, skippingBackedOff: periodic)
         let apps = candidates()
@@ -231,10 +241,15 @@ final class SwitcherCoordinator {
             for (key, app) in before where !after.contains(key) { forgetSideTables(of: app) }
         }
         await withTaskGroup(of: Void.self) { group in
-            for app in apps where providers.provider(for: app) != nil {
+            for app in apps where providers.provider(for: app) != nil && (!periodic || tabReadIsDue(app)) {
                 group.addTask { await self.readTabs(of: app) }
             }
         }
+    }
+
+    private func tabReadIsDue(_ app: AppInfo) -> Bool {
+        guard let started = tabReadStarts[app.key] else { return true }
+        return ContinuousClock.now - started >= configuration.periodicTabReadInterval
     }
 
     private func appsInStore() -> [AppKey: AppInfo] {
@@ -262,8 +277,9 @@ final class SwitcherCoordinator {
         tabFailures.removeAll()
         tabsUnavailable.removeAll()
         windowBackoff.removeAll()
+        tabReadStarts.removeAll()
         notify()
-        await serial.run(0) { await self.reconcile(seedFocus: true, sweep: true) }
+        await serial.run(0) { await self.reconcile(seedFocus: true, sweep: true, periodic: false) }
     }
 
     /// Removals are deferred while the panel is up and applied on close.
@@ -289,6 +305,7 @@ final class SwitcherCoordinator {
         if tabsUnavailable.remove(app.key) != nil { changed = true }
         tabFailures[app.key] = nil
         windowBackoff[app.key] = nil
+        tabReadStarts[app.key] = nil
         for (alias, original) in aliasToSource where Self.pid(of: original) == app.pid {
             aliasToSource[alias] = nil
             aliasFromSource[original] = nil
@@ -438,6 +455,7 @@ final class SwitcherCoordinator {
     }
 
     private func performTabRead(of app: AppInfo, provider: any TabProvider) async -> [TabSnapshot]? {
+        tabReadStarts[app.key] = .now
         let stamp = store.beginRead(for: app, kind: .tabs)
         let deadline = ContinuousClock.now + configuration.tabReadBudget
         let read: TabRead

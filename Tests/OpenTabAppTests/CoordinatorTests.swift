@@ -129,6 +129,7 @@ final class CoordinatorTests: XCTestCase {
     }
 
     func testClosedTabLeavesTheListAfterTheNextRead() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
         await activateChrome()
         XCTAssertEqual(harness.coordinator.store.tabs(in: .scripted(bundleID: chrome.bundleID, token: "w1")).count, 3)
 
@@ -155,6 +156,7 @@ final class CoordinatorTests: XCTestCase {
     }
 
     func testClosedWindowLeavesTheListAfterTheNextRead() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
         await activateChrome()
         harness.source.set([chromeWindow(1, "GitHub", focused: true), chromeWindow(2, "Docs")], for: chrome)
         provider.set(tabs: [
@@ -168,6 +170,7 @@ final class CoordinatorTests: XCTestCase {
     // MARK: Failure modes
 
     func testAutomationRefusalDegradesTheBrowserToWindowsOnly() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
         await activateChrome()
         provider.failReads(with: .notPermitted)
         await harness.coordinator.handle(.periodic)
@@ -187,6 +190,7 @@ final class CoordinatorTests: XCTestCase {
     }
 
     func testTabReadTimeoutKeepsTheCachedRows() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
         await activateChrome()
         provider.failReads(with: .timedOut)
         await harness.coordinator.handle(.periodic)
@@ -217,6 +221,7 @@ final class CoordinatorTests: XCTestCase {
     }
 
     func testRepeatedInconclusiveFailuresDropTabsAndMarkTheBrowser() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
         await activateChrome()
         provider.failReads(with: .failed(code: -1, message: "page content must not reach a log"))
         await harness.coordinator.handle(.periodic)
@@ -553,6 +558,46 @@ final class CoordinatorTests: XCTestCase {
         XCTAssertEqual(harness.source.reads(of: chrome), before + 8)
         XCTAssertEqual(chromeRows.count, 3)
         XCTAssertEqual(chromeRows.map(\.status), [.unresponsive, .unresponsive, .unresponsive])
+    }
+
+    // MARK: Tab reads on the periodic tick
+
+    func testTicksWithinTheIntervalReadABrowsersTabsOnce() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .seconds(3600)
+        for _ in 0..<3 { await harness.coordinator.handle(.periodic) }
+        XCTAssertEqual(provider.reads, 1)
+        XCTAssertEqual(harness.source.reads(of: chrome), 3, "the windows are read on every tick")
+    }
+
+    func testReadsOutsideTheTickIgnoreTheIntervalAndCountForIt() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .seconds(3600)
+        await activateChrome()
+        await harness.coordinator.handle(.periodic)
+        XCTAssertEqual(provider.reads, 1, "the activation's read counts for the interval")
+
+        await harness.coordinator.handle(.titleChanged(chrome))
+        await harness.coordinator.refreshEverything()
+        await harness.coordinator.rebuild()
+        XCTAssertEqual(provider.reads, 4)
+
+        await harness.coordinator.handle(.periodic)
+        XCTAssertEqual(provider.reads, 4)
+    }
+
+    func testEveryTickReadsWithAZeroInterval() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
+        for _ in 0..<3 { await harness.coordinator.handle(.periodic) }
+        XCTAssertEqual(provider.reads, 3)
+    }
+
+    /// A pid can be reused, so a new process must not inherit the old one's
+    /// interval.
+    func testAForgottenAppIsReadOnTheNextTick() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .seconds(3600)
+        await activateChrome()
+        await harness.coordinator.handle(.appTerminated(chrome))
+        await harness.coordinator.handle(.periodic)
+        XCTAssertEqual(provider.reads, 2)
     }
 
     // MARK: Read priority
