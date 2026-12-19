@@ -476,6 +476,85 @@ final class CoordinatorTests: XCTestCase {
         XCTAssertEqual(chromeRows.map(\.count), [3, 2, nil])
     }
 
+    // MARK: Window read backoff
+
+    /// An accessory process that owns one empty window and fails every read.
+    private let silent = AppInfo(bundleID: "com.example.silent", pid: 600, localizedName: "Silent")
+
+    /// Threshold 3, gap 1, 2, 4, 4, ...: failures on ticks 1-3 put the next
+    /// read on tick 5, then 8, 13, 18.
+    private func backOffSilentApp() {
+        harness.coordinator.configuration.windowBackoffThreshold = 3
+        harness.coordinator.configuration.windowBackoffMaxSkip = 4
+        harness.directory.set(apps: [chrome, notes, silent])
+        harness.source.fail(silent, with: .cannotComplete)
+    }
+
+    private func tick() async { await harness.coordinator.handle(.periodic) }
+
+    func testARowlessAppWhoseReadsKeepFailingIsSkippedOnLaterTicks() async {
+        backOffSilentApp()
+        let expected = [1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7]
+        for (index, reads) in expected.enumerated() {
+            await tick()
+            XCTAssertEqual(harness.source.reads(of: silent), reads, "after tick \(index + 1)")
+        }
+        XCTAssertEqual(harness.source.reads(of: notes), expected.count, "a healthy app is read every tick")
+    }
+
+    func testEventReadsAndFullRefreshesStillReadABackedOffApp() async {
+        backOffSilentApp()
+        for _ in 0..<4 { await tick() }
+        XCTAssertEqual(harness.source.reads(of: silent), 3, "tick 4 skips it")
+
+        await harness.coordinator.handle(.titleChanged(silent))
+        XCTAssertEqual(harness.source.reads(of: silent), 4)
+        await harness.coordinator.handle(.appActivated(silent, FocusGeneration(raw: 1)))
+        XCTAssertEqual(harness.source.reads(of: silent), 5)
+        await harness.coordinator.refreshEverything()
+        XCTAssertEqual(harness.source.reads(of: silent), 6)
+    }
+
+    func testASuccessfulReadEndsTheBackoff() async {
+        backOffSilentApp()
+        for _ in 0..<3 { await tick() }
+        harness.source.fail(silent, with: nil)
+        await harness.coordinator.handle(.titleChanged(silent))
+        XCTAssertEqual(harness.source.reads(of: silent), 4)
+
+        harness.source.fail(silent, with: .cannotComplete)
+        for reads in [5, 6, 7] {
+            await tick()
+            XCTAssertEqual(harness.source.reads(of: silent), reads, "the count starts over")
+        }
+        await tick()
+        XCTAssertEqual(harness.source.reads(of: silent), 7, "three new failures back it off again")
+    }
+
+    func testRebuildEndsTheBackoff() async {
+        backOffSilentApp()
+        for _ in 0..<4 { await tick() }
+        XCTAssertEqual(harness.source.reads(of: silent), 3)
+
+        await harness.coordinator.rebuild()
+        XCTAssertEqual(harness.source.reads(of: silent), 4)
+        await tick()
+        XCTAssertEqual(harness.source.reads(of: silent), 5, "one failure since the rebuild")
+    }
+
+    func testAnAppWithRowsIsReadEveryTickWhileItsReadsFail() async {
+        backOffSilentApp()
+        await activateChrome()
+        XCTAssertEqual(chromeRows.count, 3)
+
+        harness.source.fail(chrome, with: .cannotComplete)
+        let before = harness.source.reads(of: chrome)
+        for _ in 0..<8 { await tick() }
+        XCTAssertEqual(harness.source.reads(of: chrome), before + 8)
+        XCTAssertEqual(chromeRows.count, 3)
+        XCTAssertEqual(chromeRows.map(\.status), [.unresponsive, .unresponsive, .unresponsive])
+    }
+
     // MARK: Read priority
 
     func testPeriodicTickFromTheTriggerReadsAtUtilityPriority() async throws {

@@ -33,6 +33,12 @@ final class SwitcherCoordinator {
         /// Consecutive failed tab reads after which a browser's tab rows are
         /// dropped and its rows marked, so stale tabs do not linger silently.
         var tabFailureThreshold = 3
+        /// Consecutive busy or timed-out window reads of an app with no rows
+        /// after which the periodic tick starts skipping it.
+        var windowBackoffThreshold = 3
+        /// The most periodic ticks skipped between two reads of such an app.
+        /// The gap starts at one tick and doubles per failed read up to this.
+        var windowBackoffMaxSkip = 32
     }
 
     private(set) var store: TabStore
@@ -65,6 +71,16 @@ final class SwitcherCoordinator {
     private var aliasToSource: [WindowKey: WindowKey] = [:]
     private var aliasFromSource: [WindowKey: WindowKey] = [:]
     private var resolutionFailures: [WindowKey: ContinuousClock.Instant] = [:]
+    /// Periodic ticks so far: the clock `windowBackoff` counts in.
+    private var periodicTicks = 0
+    /// Apps with no rows whose window reads keep failing, and the first
+    /// periodic tick that reads each again.
+    private var windowBackoff: [AppKey: WindowBackoff] = [:]
+    private struct WindowBackoff {
+        var failures = 0
+        var skip = 0
+        var resumeTick = 0
+    }
     private let log = Log.make("coordinator")
 
     init(source: any WindowSource, activator: any WindowActivator, directory: any AppDirectory,
@@ -156,7 +172,7 @@ final class SwitcherCoordinator {
         case .titleChanged(let app):
             await refresh(app: app)
         case .periodic:
-            await reconcile(seedFocus: false, sweep: true)
+            await reconcile(seedFocus: false, sweep: true, periodic: true)
         }
     }
 
@@ -171,8 +187,16 @@ final class SwitcherCoordinator {
     /// Reads every running app in parallel. `seedFocus` marks the frontmost
     /// app's focused window as most recent: a fresh store has every
     /// `focusTick` at zero, so without it the list opens in discovery order.
-    func refreshAll(seedFocus: Bool = false) async {
-        let apps = candidates()
+    /// `skippingBackedOff` leaves out the apps `windowBackoff` holds back.
+    func refreshAll(seedFocus: Bool = false, skippingBackedOff: Bool = false) async {
+        var apps = candidates()
+        if skippingBackedOff, !windowBackoff.isEmpty {
+            let listed = appsInStore()
+            apps.removeAll { app in
+                guard listed[app.key] == nil, let backoff = windowBackoff[app.key] else { return false }
+                return periodicTicks < backoff.resumeTick
+            }
+        }
         let frontmost = seedFocus ? directory.frontmostApp()?.key : nil
         await withTaskGroup(of: Void.self) { group in
             for app in apps {
@@ -191,8 +215,9 @@ final class SwitcherCoordinator {
     }
 
     /// The periodic tick: windows, the WindowServer sweep, then tabs.
-    private func reconcile(seedFocus: Bool, sweep: Bool) async {
-        await refreshAll(seedFocus: seedFocus)
+    private func reconcile(seedFocus: Bool, sweep: Bool, periodic: Bool = false) async {
+        if periodic { periodicTicks += 1 }
+        await refreshAll(seedFocus: seedFocus, skippingBackedOff: periodic)
         let apps = candidates()
         if sweep {
             let live = await windowServer()
@@ -236,6 +261,7 @@ final class SwitcherCoordinator {
         unresponsiveApps.removeAll()
         tabFailures.removeAll()
         tabsUnavailable.removeAll()
+        windowBackoff.removeAll()
         notify()
         await serial.run(0) { await self.reconcile(seedFocus: true, sweep: true) }
     }
@@ -262,6 +288,7 @@ final class SwitcherCoordinator {
         var changed = unresponsiveApps.remove(app.key) != nil
         if tabsUnavailable.remove(app.key) != nil { changed = true }
         tabFailures[app.key] = nil
+        windowBackoff[app.key] = nil
         for (alias, original) in aliasToSource where Self.pid(of: original) == app.pid {
             aliasToSource[alias] = nil
             aliasFromSource[original] = nil
@@ -290,6 +317,7 @@ final class SwitcherCoordinator {
             log.debug("window read failed pid=\(app.pid, privacy: .public) error=\(String(describing: error), privacy: .public)")
             return
         }
+        windowBackoff[app.key] = nil
         var changed = unresponsiveApps.remove(app.key) != nil
         let resolved = await resolveKeys(in: snapshots)
         let hidden = directory.isHidden(app)
@@ -306,13 +334,46 @@ final class SwitcherCoordinator {
     /// the accessibility watch reports; `invalidUIElement` is the process
     /// going away, which the termination event reports.
     private func windowReadFailed(_ app: AppInfo, error: AXSourceError) {
-        log.notice("window read failed pid=\(app.pid, privacy: .public) error=\(error.name, privacy: .public)")
         switch error {
         case .deadlineExceeded, .cannotComplete:
+            if appsInStore()[app.key] == nil {
+                backOff(app, error: error)
+            } else {
+                windowBackoff[app.key] = nil
+                logWindowReadFailure(app, error: error)
+            }
             if unresponsiveApps.insert(app.key).inserted { notify() }
         case .notTrusted, .notImplemented, .invalidElement, .failure:
-            break
+            logWindowReadFailure(app, error: error)
         }
+    }
+
+    /// An app with rows is read every tick so it recovers quickly. One with
+    /// none has nothing to keep fresh, and some never answer at all: an
+    /// accessory process whose only window is empty and offscreen fails
+    /// every read. Its periodic reads thin out, event reads still go
+    /// through, and only its first failure and the start of the backoff
+    /// are logged at notice.
+    private func backOff(_ app: AppInfo, error: AXSourceError) {
+        var backoff = windowBackoff[app.key] ?? WindowBackoff()
+        backoff.failures += 1
+        let threshold = configuration.windowBackoffThreshold
+        if backoff.failures >= threshold {
+            backoff.skip = min(max(backoff.skip * 2, 1), configuration.windowBackoffMaxSkip)
+            backoff.resumeTick = periodicTicks + backoff.skip + 1
+        }
+        windowBackoff[app.key] = backoff
+        let failures = backoff.failures
+        if failures == 1 { logWindowReadFailure(app, error: error) }
+        if failures == threshold {
+            log.notice("window reads backed off pid=\(app.pid, privacy: .public) failures=\(failures, privacy: .public) error=\(error.name, privacy: .public)")
+        } else if failures > 1 {
+            log.debug("window read failed pid=\(app.pid, privacy: .public) error=\(error.name, privacy: .public) failures=\(failures, privacy: .public)")
+        }
+    }
+
+    private func logWindowReadFailure(_ app: AppInfo, error: AXSourceError) {
+        log.notice("window read failed pid=\(app.pid, privacy: .public) error=\(error.name, privacy: .public)")
     }
 
     /// Upgrades `.ax` keyed snapshots to `.cg` where the cascade can, and
