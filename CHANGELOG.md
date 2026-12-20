@@ -4,6 +4,13 @@ What's new in each release of OpenTab, written for the people who use it.
 Version headings and dates follow Keep a Changelog; categories are
 New / Changed / Improved / Fixed / Security.
 
+## [0.4.3] - 2026-12-20
+
+### Improved
+
+- OpenTab asks your browsers for their tabs less often while the switcher is closed, so it uses less CPU and energy in the background. A tab you open or rename in a browser window you are not using can take up to 30 seconds to show in the switcher. Tabs in the browser you are using update as before.
+- OpenTab stops asking every few seconds about background apps whose windows it cannot read, and its log no longer fills with the same failure.
+
 ## [0.4.2] - 2026-12-01
 
 ### Improved
