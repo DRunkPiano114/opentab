@@ -23,9 +23,15 @@ public final class AXRefreshTrigger: RefreshTrigger {
     private var attachRetry: Task<Void, Never>?
     private var generation = FocusGeneration.initial
     private var frontmost: FrontmostObserver?
+    /// Chrome reports dozens of title changes a second while pages load, and
+    /// every one costs a full read of the app.
+    private nonisolated static let titleInterval: Duration = .seconds(2)
+    private var titleThrottle: EventThrottle
+    private var delayedTitle: (app: AppInfo, task: Task<Void, Never>)?
 
     public nonisolated init(periodicInterval: Duration = .seconds(5)) {
         self.periodicInterval = periodicInterval
+        self.titleThrottle = EventThrottle(interval: Self.titleInterval)
         let (stream, continuation) = AsyncStream<RefreshEvent>.makeStream()
         self.events = stream
         self.continuation = continuation
@@ -71,6 +77,38 @@ public final class AXRefreshTrigger: RefreshTrigger {
         attachRetry = nil
         frontmost?.detach()
         frontmost = nil
+        delayedTitle?.task.cancel()
+        delayedTitle = nil
+        titleThrottle = EventThrottle(interval: Self.titleInterval)
+    }
+
+    private func titleChanged(_ app: AppInfo) {
+        switch titleThrottle.admit(at: .now) {
+        case .now:
+            continuation.yield(.titleChanged(app))
+        case .joined:
+            break
+        case .after(let delay):
+            delayedTitle = (app, Task { [weak self] in
+                do { try await Task.sleep(for: delay) } catch { return }
+                self?.deliverDelayedTitle()
+            })
+        }
+    }
+
+    private func deliverDelayedTitle() {
+        guard let delayed = delayedTitle else { return }
+        delayed.task.cancel()
+        delayedTitle = nil
+        titleThrottle.delivered(at: .now)
+        continuation.yield(.titleChanged(delayed.app))
+    }
+
+    /// The throttle belongs to the observed app: what the previous one still
+    /// had to report goes out now, and the next one starts fresh.
+    private func resetTitleThrottle() {
+        deliverDelayedTitle()
+        titleThrottle = EventThrottle(interval: Self.titleInterval)
     }
 
     private nonisolated static func appInfo(from notification: Notification) -> AppInfo? {
@@ -100,6 +138,11 @@ public final class AXRefreshTrigger: RefreshTrigger {
                 frontmost?.detach()
                 frontmost = nil
             }
+            if delayedTitle?.app.pid == app.pid {
+                delayedTitle?.task.cancel()
+                delayedTitle = nil
+                titleThrottle = EventThrottle(interval: Self.titleInterval)
+            }
             continuation.yield(.appTerminated(app))
         case .hidden:
             continuation.yield(.appHidden(app))
@@ -114,7 +157,7 @@ public final class AXRefreshTrigger: RefreshTrigger {
             log.notice("observer focusedWindowChanged pid=\(app.pid, privacy: .public)")
             continuation.yield(.focusedWindowChanged(app))
         case kAXTitleChangedNotification:
-            continuation.yield(.titleChanged(app))
+            titleChanged(app)
         default:
             break
         }
@@ -126,6 +169,7 @@ public final class AXRefreshTrigger: RefreshTrigger {
         attachRetry?.cancel()
         attachRetry = nil
         if frontmost?.app.pid == app.pid { return }
+        resetTitleThrottle()
         frontmost?.detach()
         frontmost = nil
 

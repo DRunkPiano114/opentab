@@ -157,4 +157,70 @@ final class ElementScannerTests: XCTestCase {
         _ = scanner.scan(wanted: [], state: &state, deadline: far, probe: probe([:], windowRoles: []))
         XCTAssertNil(state.pendingSince[5])
     }
+
+    /// Most windows have a low element id, so a window that became reachable
+    /// is found on the next short pass without another full lap.
+    func testAnExhaustedWindowIsRetriedOverTheLowIDsOnEveryInterval() {
+        var state = ElementScanner.State()
+        let counter = Counter()
+        var scanner = scanner(maxID: 1_000)
+        scanner.configuration.shortRetryIDs = 50
+        let start = ContinuousClock.now
+        for (seconds, probes) in [(0, 1_000), (60, 1_000), (120, 50), (180, 1_000), (240, 50), (300, 50)] {
+            counter.probes = 0
+            let outcome = scanner.scan(wanted: [99], state: &state, deadline: far, now: start + .seconds(seconds),
+                                       probe: probe([:], windowRoles: [], counter: counter))
+            XCTAssertEqual(outcome.found, [:])
+            XCTAssertEqual(counter.probes, probes, "at \(seconds) s")
+        }
+        counter.probes = 0
+        let found = scanner.scan(wanted: [99], state: &state, deadline: far, now: start + .seconds(360),
+                                 probe: probe([42: 99], windowRoles: [42], counter: counter))
+        XCTAssertEqual(found.found, [99: 42])
+        XCTAssertEqual(found.stop, .allFound)
+        XCTAssertEqual(counter.probes, 43)
+        XCTAssertNil(state.exhaustedAt[99])
+    }
+
+    func testFullLapsBackOffUpToTheCap() {
+        var state = ElementScanner.State()
+        let counter = Counter()
+        var scanner = scanner(maxID: 1_000)
+        scanner.configuration.shortRetryIDs = 0
+        scanner.configuration.exhaustedRetryCap = .seconds(240)
+        let start = ContinuousClock.now
+        var laps: [Int] = []
+        for minute in 0...20 {
+            counter.probes = 0
+            _ = scanner.scan(wanted: [99], state: &state, deadline: far, now: start + .seconds(minute * 60),
+                             probe: probe([:], windowRoles: [], counter: counter))
+            if counter.probes == 1_000 { laps.append(minute) }
+        }
+        XCTAssertEqual(laps, [0, 1, 3, 7, 11, 15, 19])
+    }
+
+    /// Accessibility listing the window proves it has an element.
+    func testAListedWindowStartsTheBackoffOver() {
+        var state = ElementScanner.State()
+        let counter = Counter()
+        var scanner = scanner(maxID: 1_000)
+        scanner.configuration.shortRetryIDs = 0
+        let start = ContinuousClock.now
+        func lap(at seconds: Int) -> Bool {
+            counter.probes = 0
+            _ = scanner.scan(wanted: [99], state: &state, deadline: far, now: start + .seconds(seconds),
+                             probe: probe([:], windowRoles: [], counter: counter))
+            return counter.probes == 1_000
+        }
+        XCTAssertEqual([0, 60, 180].map(lap), [true, true, true])
+        state.noteListed([99])
+        XCTAssertTrue(lap(at: 240), "one base interval, where the backoff had reached four")
+    }
+
+    func testWindowsTheServerDroppedAreForgotten() {
+        var state = ElementScanner.State()
+        _ = scanner(maxID: 10).scan(wanted: [5, 6], state: &state, deadline: far, probe: probe([:], windowRoles: []))
+        state.keepOnly([6])
+        XCTAssertEqual(Set(state.exhaustedAt.keys), [6])
+    }
 }

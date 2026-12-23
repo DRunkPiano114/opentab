@@ -55,4 +55,41 @@ final class BrowserScriptParserTests: XCTestCase {
         XCTAssertEqual(rows.first?.tabIDs, ["1391122136", "1391122140"])
         XCTAssertEqual(rows.first?.activeTabIndex, 12)
     }
+
+    /// The bulk read answers one list per property; it has to mean exactly
+    /// what the per-window rows mean.
+    func testChromiumColumnsParseToTheSameRows() {
+        let rows = ScriptValue.list([
+            window([.text("11"), .text("normal"), .text("2"),
+                    strings(["a", "b"]), strings(["Docs", "Mail"]), strings(["https://d.example/", "https://m.example/"])]),
+            window([.text("12"), .text("incognito"), .text("1"),
+                    strings(["c"]), strings(["Secret"]), strings(["https://p.example/"])]),
+        ])
+        let columns = ScriptValue.list([
+            .text("columns"), strings(["11", "12"]), strings(["normal", "incognito"]), strings(["2", "1"]),
+            .list([strings(["a", "b"]), strings(["c"])]),
+            .list([strings(["Docs", "Mail"]), strings(["Secret"])]),
+            .list([strings(["https://d.example/", "https://m.example/"]), strings(["https://p.example/"])]),
+        ])
+        XCTAssertEqual(BrowserScriptParser.chromiumWindows(columns).count, 2)
+        XCTAssertEqual(BrowserScriptParser.chromiumWindows(columns), BrowserScriptParser.chromiumWindows(rows))
+    }
+
+    func testAMismatchedTabListInColumnsDropsOnlyThatWindow() {
+        let columns = ScriptValue.list([
+            .text("columns"), strings(["11", "12"]), strings(["normal", "normal"]), strings(["1", "1"]),
+            .list([strings(["a", "b"]), strings(["c"])]),
+            .list([strings(["Docs"]), strings(["Mail"])]),
+            .list([strings(["u", "v"]), strings(["w"])]),
+        ])
+        XCTAssertEqual(BrowserScriptParser.chromiumWindows(columns).map(\.windowID), ["12"])
+    }
+
+    func testColumnsOfDifferentLengthsYieldNothing() {
+        let columns = ScriptValue.list([
+            .text("columns"), strings(["11", "12"]), strings(["normal"]), strings(["1", "1"]),
+            .list([]), .list([]), .list([]),
+        ])
+        XCTAssertTrue(BrowserScriptParser.chromiumWindows(columns).isEmpty)
+    }
 }

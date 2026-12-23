@@ -9,6 +9,10 @@ import OpenTabCore
 public final class WorkspaceAppDirectory: AppDirectory, Sendable {
     private let ignoreRules: IgnoreRules
     private let cgTable = CGWindowTable()
+    /// One periodic tick asks twice. Every process property is a synchronous
+    /// LaunchServices call on the main thread, so the second answer is reused.
+    private static let maxAge: Duration = .milliseconds(500)
+    @MainActor private var latest: (apps: [AppInfo], at: ContinuousClock.Instant)?
 
     public init(ignoreRules: IgnoreRules = IgnoreRules()) {
         self.ignoreRules = ignoreRules
@@ -16,18 +20,20 @@ public final class WorkspaceAppDirectory: AppDirectory, Sendable {
 
     @MainActor
     public func runningApps() -> [AppInfo] {
+        if let latest, ContinuousClock.now - latest.at < Self.maxAge { return latest.apps }
         let mine = getpid()
-        let owners = cgTable.layerZeroOwnerPIDs()
-        return NSWorkspace.shared.runningApplications.compactMap { app in
-            guard !app.isTerminated, app.processIdentifier != mine,
-                  owners.contains(app.processIdentifier),
+        // Starting from the window owners skips the processes that own no
+        // window, which are most of them.
+        let apps = cgTable.layerZeroOwnerPIDs().sorted().compactMap { pid -> AppInfo? in
+            guard pid != mine, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
                   app.activationPolicy == .regular || app.activationPolicy == .accessory
             else { return nil }
             let bundleID = app.bundleIdentifier ?? ""
             guard !ignoreRules.bundleIDs.contains(bundleID) else { return nil }
-            return AppInfo(bundleID: bundleID, pid: app.processIdentifier,
-                           localizedName: app.localizedName ?? "")
+            return AppInfo(bundleID: bundleID, pid: pid, localizedName: app.localizedName ?? "")
         }
+        latest = (apps, .now)
+        return apps
     }
 
     @MainActor

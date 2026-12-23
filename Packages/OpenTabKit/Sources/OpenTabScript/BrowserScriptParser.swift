@@ -40,7 +40,9 @@ enum BrowserScriptParser {
     }
 
     static func chromiumWindows(_ value: ScriptValue) -> [ChromiumWindowRow] {
-        (value.items ?? []).compactMap { entry in
+        var windows = value.items ?? []
+        if windows.first?.string == "columns" { windows = rows(fromColumns: windows.dropFirst()) }
+        return windows.compactMap { entry in
             guard let fields = entry.items, fields.count == 6,
                   let windowID = fields[0].string, !windowID.isEmpty,
                   let mode = fields[1].string,
@@ -56,5 +58,13 @@ enum BrowserScriptParser {
                                      titles: titles.map { $0.string ?? "" },
                                      urls: urls.map { $0.string ?? "" })
         }
+    }
+
+    /// Turns one list per property into one list per window. Lists of
+    /// different lengths say nothing about which window is which.
+    private static func rows(fromColumns columns: ArraySlice<ScriptValue>) -> [ScriptValue] {
+        let lists = columns.map { $0.items ?? [] }
+        guard let count = lists.first?.count, lists.allSatisfy({ $0.count == count }) else { return [] }
+        return (0..<count).map { index in .list(lists.map { $0[index] }) }
     }
 }

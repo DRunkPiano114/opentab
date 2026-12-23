@@ -600,6 +600,87 @@ final class CoordinatorTests: XCTestCase {
         XCTAssertEqual(provider.reads, 2)
     }
 
+    // MARK: Slow tab reads
+
+    /// The recency order must follow the user at once: a browser that takes
+    /// its whole budget to list its tabs cannot hold up the next switch.
+    func testASwitchIsRecordedWhileATabReadIsStillRunning() async throws {
+        await activateChrome()
+        harness.source.set([window(9, notes, title: "Groceries", focused: true)], for: notes)
+        let trigger = FakeRefreshTrigger()
+        harness.coordinator.start(trigger: trigger)
+        defer { harness.coordinator.stop() }
+
+        provider.holdReads()
+        defer { provider.releaseReads() }
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
+        let reads = provider.reads
+        trigger.send(.titleChanged(chrome))
+        try await poll("the tab read to start") { provider.reads > reads }
+        trigger.send(.periodic)
+        let switched = ContinuousClock.now
+        trigger.send(.appActivated(notes, FocusGeneration(raw: 2)))
+        try await poll("the switch to lead the list") { harness.rows.first?.appName == notes.localizedName }
+        XCTAssertLessThan(ContinuousClock.now - switched, .seconds(1), "the held read ends after two")
+    }
+
+    func testASwitchIsRecordedWhileAFullRefreshReadsTabs() async throws {
+        await activateChrome()
+        harness.source.set([window(9, notes, title: "Groceries", focused: true)], for: notes)
+        provider.holdReads()
+        let reads = provider.reads
+        let refresh = Task { await harness.coordinator.refreshEverything() }
+        try await poll("the tab read to start") { provider.reads > reads }
+        let switched = ContinuousClock.now
+        await harness.coordinator.handle(.appActivated(notes, FocusGeneration(raw: 2)))
+        XCTAssertLessThan(ContinuousClock.now - switched, .seconds(1), "the held read ends after two")
+        XCTAssertEqual(harness.rows.first?.appName, notes.localizedName)
+        provider.releaseReads()
+        await refresh.value
+    }
+
+    func testATabReadThatOutlivesItsBrowserAddsNothing() async throws {
+        await activateChrome()
+        provider.holdReads()
+        let reads = provider.reads
+        let read = Task { await harness.coordinator.handle(.titleChanged(chrome)) }
+        try await poll("the tab read to start") { provider.reads > reads }
+        harness.directory.set(apps: [notes])
+        await harness.coordinator.handle(.appTerminated(chrome))
+        provider.releaseReads()
+        await read.value
+        XCTAssertTrue(chromeRows.isEmpty)
+    }
+
+    /// A switch in the middle of a tab read makes the store drop the result;
+    /// the next tick has to read again and not wait out the interval.
+    func testATabReadDroppedByASwitchIsRepeatedOnTheNextTick() async throws {
+        harness.coordinator.configuration.periodicTabReadInterval = .seconds(3600)
+        await activateChrome()
+        provider.holdReads()
+        let reads = provider.reads
+        let read = Task { await harness.coordinator.handle(.titleChanged(chrome)) }
+        try await poll("the tab read to start") { provider.reads > reads }
+        await harness.coordinator.handle(.appActivated(notes, FocusGeneration(raw: 2)))
+        provider.releaseReads()
+        await read.value
+        await harness.coordinator.handle(.periodic)
+        XCTAssertEqual(provider.reads, reads + 2)
+    }
+
+    /// A browser cooling down after a timeout was not asked again, so its
+    /// tabs stay; only answers that never came count towards dropping them.
+    func testReadsRefusedDuringACooldownKeepTheTabs() async {
+        harness.coordinator.configuration.periodicTabReadInterval = .zero
+        await activateChrome()
+        provider.failReads(with: .timedOut)
+        await harness.coordinator.handle(.periodic)
+        provider.failReads(with: .coolingDown)
+        for _ in 0..<10 { await harness.coordinator.handle(.periodic) }
+        XCTAssertEqual(chromeRows.map(\.count), [3, 2, nil])
+        XCTAssertEqual(chromeRows.map(\.status), [.normal, .normal, .normal])
+    }
+
     // MARK: Read priority
 
     func testPeriodicTickFromTheTriggerReadsAtUtilityPriority() async throws {

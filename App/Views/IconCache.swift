@@ -14,13 +14,17 @@ final class IconCache {
     static let shared = IconCache()
 
     private var cache: [String: NSImage] = [:]
+    /// Resolved bundle paths. Asking for one is a LaunchServices call, and the
+    /// panel-show path needs one per row.
+    private var paths: [AppInfo: String] = [:]
     private let pointSize: CGFloat = Theme.iconSize
     /// Render for Retina; 1x displays downsample cleanly.
     private let scale: CGFloat = 2
 
     /// Nil when no bundle path can be resolved for the app.
     func icon(for app: AppInfo) -> NSImage? {
-        guard let path = Self.bundlePath(for: app) else { return nil }
+        guard let path = paths[app] ?? Self.bundlePath(for: app) else { return nil }
+        paths[app] = path
         if let hit = cache[path] { return hit }
         let raster = Self.rasterise(NSWorkspace.shared.icon(forFile: path),
                                     pointSize: pointSize, scale: scale)

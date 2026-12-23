@@ -31,6 +31,27 @@ final class BrowserScriptsTests: XCTestCase {
         XCTAssertTrue(chromium.contains("mode of browserWindow"))
     }
 
+    /// One Apple Event per property for the whole browser. The window ids are
+    /// read again at the end, because a window that moved between two events
+    /// would hand its tabs to another one.
+    func testChromiumReadAsksForEveryWindowAtOnceAndChecksTheOrderHeld() {
+        let source = BrowserScripts.chromiumReadTabs(bundleID: "com.google.Chrome")
+        for property in ["id", "title", "URL"] {
+            XCTAssertTrue(source.contains("\(property) of every tab of every window"), property)
+        }
+        XCTAssertTrue(source.contains("if (id of every window) is windowIDs then"))
+    }
+
+    /// Reading the id of each tab in turn costs one Apple Event per tab, which
+    /// uses up the activation budget in a window with many tabs.
+    func testChromiumTabLookupReadsTheIDsInOneEvent() {
+        for source in [BrowserScripts.chromiumActivateTab(bundleID: "com.google.Chrome", windowID: "1", tabID: "9"),
+                       BrowserScripts.chromiumCloseTab(bundleID: "com.google.Chrome", windowID: "1", tabID: "9")] {
+            XCTAssertTrue(source.contains("set tabIDs to id of every tab of browserWindow"))
+            XCTAssertTrue(source.contains("if (item position of tabIDs as text) is \"9\" then"))
+        }
+    }
+
     func testCloseScriptDoesNotActivateTheTarget() {
         for source in [BrowserScripts.safariCloseTab(bundleID: "com.apple.Safari", windowID: "1", tabIndex: 2),
                        BrowserScripts.chromiumCloseTab(bundleID: "com.google.Chrome", windowID: "1", tabID: "9")] {

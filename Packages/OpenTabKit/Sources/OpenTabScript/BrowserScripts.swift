@@ -43,11 +43,26 @@ enum BrowserScripts {
         """)
     }
 
-    /// One row per window: {window id, mode, active tab index, {tab ids},
-    /// {tab titles}, {tab URLs}}.
+    /// {"columns", {window ids}, {modes}, {active tab indices}, {{tab ids}},
+    /// {{tab titles}}, {{tab URLs}}}, one Apple Event per property for the
+    /// whole browser: with four windows 64 ms against 237 ms window by window.
+    ///
+    /// Windows are addressed by their order, so one that opened, closed or
+    /// came forward between two events would shift the columns against each
+    /// other. The ids are read again at the end; when they differ, or when one
+    /// window fails the bulk form, the answer is one row per window instead:
+    /// {window id, mode, active tab index, {tab ids}, {tab titles}, {tab URLs}}.
+    /// A timeout is passed on, because a second round would only wait again.
     static func chromiumReadTabs(bundleID: String) -> String {
         timed("""
         tell application id "\(bundleID)"
+        \ttry
+        \t\tset windowIDs to id of every window
+        \t\tset columns to {"columns", windowIDs, mode of every window, active tab index of every window, id of every tab of every window, title of every tab of every window, URL of every tab of every window}
+        \t\tif (id of every window) is windowIDs then return columns
+        \ton error number errorNumber
+        \t\tif errorNumber is -1712 then error number errorNumber
+        \tend try
         \tset collected to {}
         \trepeat with browserWindow in windows
         \t\ttry
@@ -84,7 +99,9 @@ enum BrowserScripts {
     }
 
     /// Chromium tabs carry stable ids but expose no index, so the index the
-    /// window needs is recovered by walking the tab list.
+    /// window needs is recovered from the list of ids. The list is one Apple
+    /// Event however many tabs there are; the tab found is asked for its id
+    /// once more, since a tab closed in between moves the ones after it.
     static func chromiumActivateTab(bundleID: String, windowID: String, tabID: String) -> String {
         chromiumTabLoop(bundleID: bundleID, windowID: windowID, tabID: tabID, action: """
         \t\t\t\t\tset visible of browserWindow to true
@@ -106,10 +123,13 @@ enum BrowserScripts {
         tell application id "\(bundleID)"
         \trepeat with browserWindow in windows
         \t\tif (id of browserWindow as text) is \(AppleScriptLiteral.quoted(windowID)) then
-        \t\t\trepeat with position from 1 to count of tabs of browserWindow
-        \t\t\t\tif (id of tab position of browserWindow as text) is \(AppleScriptLiteral.quoted(tabID)) then
+        \t\t\tset tabIDs to id of every tab of browserWindow
+        \t\t\trepeat with position from 1 to count of tabIDs
+        \t\t\t\tif (item position of tabIDs as text) is \(AppleScriptLiteral.quoted(tabID)) then
+        \t\t\t\t\tif (id of tab position of browserWindow as text) is \(AppleScriptLiteral.quoted(tabID)) then
         \(action)
-        \t\t\t\t\treturn true
+        \t\t\t\t\t\treturn true
+        \t\t\t\t\tend if
         \t\t\t\tend if
         \t\t\tend repeat
         \t\tend if

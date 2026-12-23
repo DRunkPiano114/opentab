@@ -75,9 +75,9 @@ final class SafariTabProviderTests: XCTestCase {
         let provider = provider(recorder, policy: .allTabs, health: health)
         do {
             _ = try await provider.readTabs(for: safari, deadline: deadline)
-            XCTFail("expected a timeout")
+            XCTFail("expected a refusal")
         } catch let error as ScriptError {
-            XCTAssertEqual(error, .timedOut)
+            XCTAssertEqual(error, .coolingDown, "the browser was not asked, so this is no new failure")
         } catch {
             XCTFail("unexpected error \(error)")
         }

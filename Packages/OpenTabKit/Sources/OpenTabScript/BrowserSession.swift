@@ -8,12 +8,12 @@ struct BrowserSession: Sendable {
     let health: BrowserHealth
 
     /// `nil` means the target is not running, which is a skip rather than a
-    /// failure. A target still cooling down after a timeout throws `.timedOut`
+    /// failure. A target still cooling down after a timeout throws `.coolingDown`
     /// so the caller keeps showing its cached rows.
     func run(_ source: String, bundleID: String, cacheable: Bool,
              deadline: ContinuousClock.Instant) async throws -> ScriptValue? {
         guard liveness.isRunning(bundleID: bundleID) else { return nil }
-        guard !health.isCoolingDown(bundleID) else { throw ScriptError.timedOut }
+        guard !health.isCoolingDown(bundleID) else { throw ScriptError.coolingDown }
         do {
             let value = try await engine.run(source, lane: bundleID, cacheable: cacheable,
                                              deadline: deadline)

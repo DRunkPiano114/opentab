@@ -93,6 +93,7 @@ final class FakeTabProvider: TabProvider, @unchecked Sendable {
         var readError: ScriptError?
         var activateError: (any Error)?
         var reads = 0
+        var holding = false
         var activated: [TabSnapshot] = []
         /// Applied to `tabs` after each activation, to script what the
         /// browser does in response.
@@ -116,6 +117,12 @@ final class FakeTabProvider: TabProvider, @unchecked Sendable {
         lock.withLock { $0.onActivate = body }
     }
 
+    /// Reads that start from now on answer only after `releaseReads()`, or
+    /// after two seconds, as a real read ends with its budget.
+    func holdReads() { lock.withLock { $0.holding = true } }
+    func releaseReads() { lock.withLock { $0.holding = false } }
+    var isHoldingReads: Bool { lock.withLock { $0.holding } }
+
     var reads: Int { lock.withLock { $0.reads } }
     var activated: [TabSnapshot] { lock.withLock { $0.activated } }
 
@@ -124,6 +131,8 @@ final class FakeTabProvider: TabProvider, @unchecked Sendable {
             state.reads += 1
             return (state.tabs, state.readError)
         }
+        let limit = ContinuousClock.now + .seconds(2)
+        while isHoldingReads, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(5)) }
         if let error { throw error }
         return tabs
     }

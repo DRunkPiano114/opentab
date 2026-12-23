@@ -64,14 +64,18 @@ final class SwitcherCoordinator {
     private let windowServer: @Sendable () async -> Set<UInt32>?
     private let lane = ReadLane<AppKey>()
     /// Events and full refreshes run one at a time: a wake or Space change
-    /// arriving mid-tick must not race the tick's own reads and sweep.
+    /// arriving mid-tick must not race the tick's own reads and sweep. The
+    /// tab reads an event leads to run after it, outside this lane: a browser
+    /// can take its whole budget to answer, and an app switch waiting behind
+    /// that would leave the list in the old order. `lane` orders those.
     private let serial = ReadLane<Int>()
     private var eventTask: Task<Void, Never>?
     /// Consecutive failed tab reads per browser, and the browsers whose tab
     /// rows were dropped because of them.
     private var tabFailures: [AppKey: Int] = [:]
     private var tabsUnavailable: Set<AppKey> = []
-    /// When each browser's latest tab read started.
+    /// When each browser's latest tab read started; no entry for one that is
+    /// due at once, and none for one that was forgotten.
     private var tabReadStarts: [AppKey: ContinuousClock.Instant] = [:]
     /// Resolved `.cg` key -> the `.ax` key the source cached the element
     /// under, and the reverse. Activation goes through the original key.
@@ -136,7 +140,8 @@ final class SwitcherCoordinator {
                 if case .periodic = event {
                     Task(priority: .utility) { await self.handle(event) }
                 } else {
-                    await self.handle(event)
+                    let browsers = await self.processInTurn(event)
+                    if !browsers.isEmpty { Task { await self.readTabs(of: browsers) } }
                 }
             }
         }
@@ -148,19 +153,41 @@ final class SwitcherCoordinator {
     }
 
     func handle(_ event: RefreshEvent) async {
-        await serial.run(0) { await self.process(event) }
+        await readTabs(of: await processInTurn(event))
     }
 
-    private func process(_ event: RefreshEvent) async {
+    /// Processes `event` after every earlier one and returns the apps whose
+    /// tabs are to be read now.
+    private func processInTurn(_ event: RefreshEvent) async -> [AppInfo] {
+        await inTurn { await self.process(event) }
+    }
+
+    private func inTurn(_ body: @escaping @Sendable () async -> [AppInfo]) async -> [AppInfo] {
+        let browsers = OSAllocatedUnfairLock<[AppInfo]>(initialState: [])
+        await serial.run(0) {
+            let due = await body()
+            browsers.withLock { $0 = due }
+        }
+        return browsers.withLock { $0 }
+    }
+
+    private func readTabs(of apps: [AppInfo]) async {
+        await withTaskGroup(of: Void.self) { group in
+            for app in apps { group.addTask { await self.readTabs(of: app) } }
+        }
+    }
+
+    private func process(_ event: RefreshEvent) async -> [AppInfo] {
         switch event {
         case .appActivated(let app, let generation):
             store.advanceGeneration(to: generation)
-            await refresh(app: app, bumpFocused: true)
+            await readWindows(of: app, bumpFocused: true)
+            return [app]
         case .appLaunched(let app):
             // Launch is reported before the app has windows, and its activation
             // usually precedes them too; without the second read the first
             // window only shows up on the periodic tick, unfocused.
-            await refresh(app: app)
+            await readWindows(of: app, bumpFocused: false)
             let delay = configuration.launchSettleDelay
             Task { [weak self] in
                 try? await Task.sleep(for: delay)
@@ -168,6 +195,7 @@ final class SwitcherCoordinator {
                 let frontmost = self.directory.frontmostApp()?.key == app.key
                 await self.refresh(app: app, bumpFocused: frontmost)
             }
+            return [app]
         case .appTerminated(let app):
             forget(app)
         case .appHidden(let app):
@@ -175,12 +203,15 @@ final class SwitcherCoordinator {
         case .appUnhidden(let app):
             if store.setHidden(false, for: app.key) { notify() }
         case .focusedWindowChanged(let app):
-            await refresh(app: app, bumpFocused: true)
+            await readWindows(of: app, bumpFocused: true)
+            return [app]
         case .titleChanged(let app):
-            await refresh(app: app)
+            await readWindows(of: app, bumpFocused: false)
+            return [app]
         case .periodic:
-            await reconcile(seedFocus: false, sweep: true, periodic: true)
+            return await reconcileWindows(seedFocus: false, sweep: true, periodic: true).filter(tabReadIsDue)
         }
+        return []
     }
 
     /// Reads one app's windows and, when it has a provider, its tabs.
@@ -218,14 +249,20 @@ final class SwitcherCoordinator {
     /// would strike out windows that are only momentarily off the table.
     /// Serialised with the event stream.
     func refreshEverything(seedFocus: Bool = false) async {
-        await serial.run(0) { await self.reconcile(seedFocus: seedFocus, sweep: false, periodic: false) }
+        await reconcile(seedFocus: seedFocus, sweep: false)
     }
 
-    /// The periodic tick: windows, the WindowServer sweep, then tabs.
-    /// `periodic` marks the tick itself: it advances the backoff clock, skips
-    /// backed-off apps, and leaves out browsers whose tabs were read within
-    /// `periodicTabReadInterval`.
-    private func reconcile(seedFocus: Bool, sweep: Bool, periodic: Bool) async {
+    /// Windows and the WindowServer sweep in turn with the events, then every
+    /// browser's tabs.
+    private func reconcile(seedFocus: Bool, sweep: Bool) async {
+        await readTabs(of: await inTurn {
+            await self.reconcileWindows(seedFocus: seedFocus, sweep: sweep, periodic: false)
+        })
+    }
+
+    /// Everything but the tabs; returns the browsers. `periodic` marks the
+    /// tick itself: it advances the backoff clock and skips backed-off apps.
+    private func reconcileWindows(seedFocus: Bool, sweep: Bool, periodic: Bool) async -> [AppInfo] {
         if periodic { periodicTicks += 1 }
         await refreshAll(seedFocus: seedFocus, skippingBackedOff: periodic)
         let apps = candidates()
@@ -240,11 +277,7 @@ final class SwitcherCoordinator {
             let after = Set(appsInStore().keys)
             for (key, app) in before where !after.contains(key) { forgetSideTables(of: app) }
         }
-        await withTaskGroup(of: Void.self) { group in
-            for app in apps where providers.provider(for: app) != nil && (!periodic || tabReadIsDue(app)) {
-                group.addTask { await self.readTabs(of: app) }
-            }
-        }
+        return apps.filter { providers.provider(for: $0) != nil }
     }
 
     private func tabReadIsDue(_ app: AppInfo) -> Bool {
@@ -279,7 +312,7 @@ final class SwitcherCoordinator {
         windowBackoff.removeAll()
         tabReadStarts.removeAll()
         notify()
-        await serial.run(0) { await self.reconcile(seedFocus: true, sweep: true, periodic: false) }
+        await reconcile(seedFocus: true, sweep: true)
     }
 
     /// Removals are deferred while the panel is up and applied on close.
@@ -461,6 +494,10 @@ final class SwitcherCoordinator {
         let read: TabRead
         do {
             read = try await provider.readTabsWithCoverage(for: app, deadline: deadline)
+        } catch ScriptError.coolingDown {
+            tabReadStarts[app.key] = nil
+            log.debug("tab read skipped pid=\(app.pid, privacy: .public): cooling down")
+            return nil
         } catch let error as ScriptError {
             await tabReadFailed(app, error: error)
             return nil
@@ -468,11 +505,15 @@ final class SwitcherCoordinator {
             log.debug("tab read failed pid=\(app.pid, privacy: .public) error=\(String(describing: error), privacy: .public)")
             return nil
         }
+        // The app quit, or the list was rebuilt, while the browser answered.
+        guard tabReadStarts[app.key] != nil else { return nil }
         tabFailures[app.key] = nil
         var changed = tabsUnavailable.remove(app.key) != nil
         let rekeyed = rekeyScriptWindows(in: read.snapshots, app: app)
         let result = store.applyTabs(rekeyed, for: app, stability: provider.tokenStability,
                                      coverage: Self.rekeyed(read.coverage, app: app), stamp: stamp)
+        // The user switched apps meanwhile and nothing was stored.
+        if result.disposition == .staleGeneration { tabReadStarts[app.key] = nil }
         if result.disposition == .applied, result.changed { changed = true }
         if changed { notify() }
         if result.disposition == .applied {
@@ -495,6 +536,8 @@ final class SwitcherCoordinator {
         case .notPermitted, .permissionUndetermined:
             gate.noteRefusal(of: app)
             await dropTabs(of: app)
+        case .coolingDown:
+            break
         case .timedOut, .indexRace, .notFound, .failed, .compileFailed, .cancelled:
             let failures = (tabFailures[app.key] ?? 0) + 1
             tabFailures[app.key] = failures
@@ -677,7 +720,7 @@ final class SwitcherCoordinator {
         } catch let error as ScriptError {
             log.notice("tab select failed pid=\(app.pid, privacy: .public) error=\(Self.label(error), privacy: .public)")
             switch error {
-            case .timedOut, .cancelled:
+            case .timedOut, .coolingDown, .cancelled:
                 return .unknown
             case .targetNotRunning:
                 forget(app)

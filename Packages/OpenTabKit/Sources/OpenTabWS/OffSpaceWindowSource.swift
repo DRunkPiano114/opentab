@@ -48,7 +48,8 @@ public struct OffSpaceConfiguration: Sendable, Equatable {
     public var scanBudget: Duration = .milliseconds(200)
     /// How long a window a full cycle failed to reach is left alone. Rows on
     /// a Space with no element behind them (Chrome and WeChat keep several)
-    /// cost a full cycle each time, 0.5-1.3s of IPC on that app's queue.
+    /// cost 0.5-1.3s of IPC on that app's queue per full cycle, so the
+    /// scanner spaces further cycles out and asks for the low ids in between.
     public var exhaustedRetry: Duration = .seconds(300)
     /// A window whose CGS Space list is empty is either being moved between
     /// Spaces (a fullscreen transition takes about a second) or ordered out
@@ -312,6 +313,8 @@ public final class OffSpaceWindowSource: WindowSource, @unchecked Sendable {
         pidState.lastSnapshot = pidState.lastSnapshot.filter { existing.contains($0.key) }
         pidState.filtered.formIntersection(existing)
         for wid in axWindowIDs { pidState.reached.removeValue(forKey: wid) }
+        pidState.scan.keepOnly(existing)
+        pidState.scan.noteListed(axWindowIDs)
 
         var candidates = Set(rows.filter(WindowServerTable.isCandidate).map(\.id)).subtracting(axWindowIDs)
         // A window this source listed before is reported ordered out on every

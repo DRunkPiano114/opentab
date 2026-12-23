@@ -11,8 +11,7 @@ import OpenTabCore
 /// macOS offers: it triggers neither the workspace launch and termination
 /// notifications nor a key-value observation of the running-application list,
 /// however reliably both fire for any other application. Rescanning on a
-/// timer is therefore the only way it is ever found, and the cost of one pass
-/// over the list is negligible. The observation is kept because it does fire
+/// timer is therefore the only way it is ever found. The observation is kept because it does fire
 /// for a copy whose bundle id differs from ours, which is then reported at
 /// once instead of at the next tick.
 @MainActor
@@ -36,6 +35,11 @@ final class InstanceWatch {
     /// Debug and release builds carry different bundle ids and both are the
     /// switcher, so the whole family counts.
     nonisolated static let bundleIDPrefix = "im.opentab.app"
+
+    /// The ids the builds use. Looking them up is a fraction of a millisecond;
+    /// reading every running application's id is a LaunchServices call each,
+    /// tens of milliseconds of main thread per pass.
+    private static let bundleIDs = [bundleIDPrefix, bundleIDPrefix + ".dev"]
 
     /// How long a copy can be running, or gone, before it is noticed.
     private static let pollInterval = Duration.seconds(5)
@@ -91,7 +95,7 @@ final class InstanceWatch {
     }
 
     private func rescan() {
-        let candidates = NSWorkspace.shared.runningApplications.map {
+        let candidates = Self.bundleIDs.flatMap(NSRunningApplication.runningApplications(withBundleIdentifier:)).map {
             Candidate(pid: $0.processIdentifier, bundleIdentifier: $0.bundleIdentifier,
                       bundleURL: $0.bundleURL, isTerminated: $0.isTerminated)
         }

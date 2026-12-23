@@ -6,6 +6,9 @@ public enum ScriptError: Error, Sendable, Hashable {
     case compileFailed(code: Int, message: String)
     /// Our own budget expired, or the target reported `errAETimeout`.
     case timedOut
+    /// The target timed out moments ago and was not asked. Says nothing new
+    /// about it, so it must not count as another failure.
+    case coolingDown
     /// `-1743` / `-10004`. Ambiguous by itself; see `AutomationSelfCheck`.
     case notPermitted
     /// `-1744`: no authorisation record. Cannot distinguish "never asked" from
