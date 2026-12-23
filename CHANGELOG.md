@@ -4,6 +4,18 @@ What's new in each release of OpenTab, written for the people who use it.
 Version headings and dates follow Keep a Changelog; categories are
 New / Changed / Improved / Fixed / Security.
 
+## [0.4.4] - 2026-12-24
+
+### Improved
+
+- Reading and choosing tabs in Chrome and other Chromium browsers is faster, most of all with several windows or many tabs in one window.
+- OpenTab uses less CPU in the background: it reacts to a burst of title changes once every two seconds, and searches less often for windows on other Spaces that it could not reach. Opening the switcher still refreshes the app in front at once.
+
+### Fixed
+
+- The switcher could open with your windows in an old order, because an app switch was recorded only after a busy browser had finished listing its tabs. Switches are now recorded without waiting for the browser.
+- A browser that was slow to answer once could lose all its tabs in the switcher for a while. They now stay unless it repeatedly fails to answer.
+
 ## [0.4.3] - 2026-12-20
 
 ### Improved
